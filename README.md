@@ -145,7 +145,7 @@ Key flags:
 
 | Flag | Meaning |
 |---|---|
-| `--local-ip IP` | Source address for SCTP **and** the address advertised as the eNB S1-U endpoint. The S1-U socket binds to it, so this is also where downlink GTP-U must arrive. |
+| `--local-ip IP` | Source address for SCTP **and** the address advertised as the eNB S1-U endpoint. The S1-U socket binds to it, so this is also where downlink GTP-U must arrive. **Required for a working user plane** — without it the advertised S1-U address is a placeholder nobody answers. |
 | `--s1u-port P` | Local UDP port for S1-U. Default 2152. **Must** match what the SGW-U sends to; changing it loses all downlink. |
 | `--no-uplane` | Signalling only. No tun, no GTP-U. |
 | `--churn-rate R` | Detach R UEs per second and re-attach them (steady-state churn). |
@@ -168,7 +168,33 @@ one of the reasons this project exists.)
 | S1-U downlink (GTP-U → TEID lookup → tun) | working, verified end to end |
 | TEID / bearer table | working (5000-bearer unit test) |
 | tun management (create, IPv4, MTU, up, IPv6 off) | working |
+| per-UE policy routing (netlink, no `ip` dependency) | working — **required**, see below |
 | IPv6 inner | **not implemented** — `ENOSYS`, documented in `src/tun.h` |
+
+### Routing is not optional
+
+Creating a tun and giving it an address is **not enough** to make a UE's traffic
+use it. The kernel picks routes by *destination*: a packet to `10.20.0.1` matches
+the on-link subnet of the physical NIC and leaves through it, never touching the
+tun. Measured: `ping -I ltesim0` was 100 % loss while eUPF's counters did not
+move a single packet.
+
+ltesim therefore installs a **policy route per UE** (`ip rule add from <ue_ip>`,
+netlink, no `ip` binary needed):
+
+```
+15935248:  from 10.66.4.112 lookup 15935248
+table 15935248: default dev ltesim0 scope link
+```
+
+Why policy routing rather than a global default route: with `--network host` the
+global table is shared with the whole machine. A global default via the tun would
+also capture uplane's own `sendto(SGW-U:2152)` — the GTP-U packets would be read
+back off the tun and re-encapsulated. Measured: 2.58 M packets / 1.58 GB through
+the tun in under a minute before the qdisc started dropping.
+
+Rules left behind by a `SIGKILL` are swept at startup, scoped by the table-number
+prefix derived from `--local-ip`.
 
 ### What is verified, and how
 
@@ -179,3 +205,5 @@ one of the reasons this project exists.)
 | Bearer table | 5000 bearers, TEID reuse ban, delete-then-lookup (`tests/test_session.c`) |
 | Data path | Real tun + fake SGW-U through the kernel stack, both directions, plus an unknown-TEID drop test (`tests/test_uplane.c`) |
 | Live core network | Attach against a real MME; uplink GTP-U captured leaving for the SGW-U; downlink injected and observed landing on the tun |
+| End-to-end ping | 10/10 UEs ping the gateway with **zero manual configuration**, `tx`/`rx` byte counts symmetric |
+| Routing cleanliness | after 49 churn cycles the set of installed rules equals the set of tun addresses — no leak, no mismatch |
