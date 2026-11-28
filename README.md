@@ -169,6 +169,7 @@ one of the reasons this project exists.)
 | TEID / bearer table | working (5000-bearer unit test) |
 | tun management (create, IPv4, MTU, up, IPv6 off) | working |
 | per-UE policy routing (netlink, no `ip` dependency) | working — **required**, see below |
+| multiple E-RABs sharing one tun (IMS: QCI 5 + QCI 1) | working — uplink uses the primary (lowest E-RAB id) bearer |
 | IPv6 inner | **not implemented** — `ENOSYS`, documented in `src/tun.h` |
 
 ### Routing is not optional
@@ -183,9 +184,17 @@ ltesim therefore installs a **policy route per UE** (`ip rule add from <ue_ip>`,
 netlink, no `ip` binary needed):
 
 ```
-15935248:  from 10.66.4.112 lookup 15935248
+10000:  from 10.66.4.112 lookup 15935248
 table 15935248: default dev ltesim0 scope link
 ```
+
+**The rule priority must be below 32766.** That is not a detail: a rule placed
+after the `main` table is never consulted. Measured — with the priority set to
+the table number (15869712), `ip rule show` listed the rule, `ip route show
+table` listed the default, and yet `ip route get` still returned the physical
+NIC. Ping worked (the packet went out on-link, straight to the gateway) while
+`STATS-UP` reported `tx=0 rx=0`: not one packet entered the tun. That is the
+worst kind of green — the check passes and nothing is being tested.
 
 Why policy routing rather than a global default route: with `--network host` the
 global table is shared with the whole machine. A global default via the tun would

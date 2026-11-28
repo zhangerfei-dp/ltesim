@@ -171,6 +171,26 @@ int ltesim_session_del_ref(uint32_t teid, int *out_fd)
     return -1;
 }
 
+uint32_t ltesim_session_primary_teid(int tun_fd)
+{
+    int i;
+    uint32_t best_teid = 0;
+    int best_erab = 0x7FFFFFFF;
+
+    for (i = 0; i < SESSION_BUCKETS; i++) {
+        const entry_t *e;
+        for (e = g_bucket[i]; e; e = e->next) {
+            if (e->b.tun_fd != tun_fd)
+                continue;
+            if (best_teid == 0 || e->b.erab_id < best_erab) {
+                best_erab = e->b.erab_id;
+                best_teid = e->b.teid;
+            }
+        }
+    }
+    return best_teid;
+}
+
 int ltesim_session_fd_refs(int tun_fd)
 {
     int i, n = 0;

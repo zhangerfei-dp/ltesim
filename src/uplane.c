@@ -37,6 +37,22 @@
 #define EV_UDP4 UINT64_C(0xFFFFFFFFFFFFFFFE)
 #define EV_UDP6 UINT64_C(0xFFFFFFFFFFFFFFFD)
 
+/*
+ * ⚠ tun 的 epoll tag 是 **fd**，不是 TEID（2026-11-28 改）。
+ *
+ * 原来用 TEID 做 tag。但同一 UE 的多个 E-RAB 共用同一个 tun fd：
+ *   · 第一个承载注册成功（tag = TEID_1）
+ *   · 第二个承载对**同一个 fd** 再 ADD ⇒ EEXIST
+ *   · 错误处理把 tun 关掉 ⇒ 整个 UE 的用户面消失
+ * 而 epoll 对同一个 fd 只能有一个 tag，所以「一个承载一个 tag」在
+ * 结构上就不可能 —— 上行必须按 fd 反查用哪个 TEID。
+ *
+ * 实测（IMS APN，两个承载）：
+ *   [uplane] TEID=2 的 tun 加入 epoll 失败: File exists
+ *   [uplane] TEID=5 的 tun 加入 epoll 失败: File exists
+ *   ⇒ 那个 UE 的 tun 被销毁，信令全绿而数据全丢
+ */
+
 typedef struct {
     int             is_del;   /* 0 = add, 1 = del（只用到 b.teid） */
     ltesim_bearer_t b;
@@ -252,12 +268,25 @@ static int send_to_peer(const ltesim_bearer_t *b, const uint8_t *pkt,
     return -1;
 }
 
-static void handle_uplink(uint32_t teid)
+static void handle_uplink(int tun_fd)
 {
-    const ltesim_bearer_t *b = ltesim_session_get(teid);
+    /*
+     * 上行只能带一个 TEID。用**主承载**（erab_id 最小 ≈ 默认承载）。
+     *
+     * 为什么不是「最后注册的那条」：E-RAB 的建立顺序不保证；而且默认承载
+     * 是 QCI 5（信令）/ QCI 9（数据），专用承载才是 QCI 1（语音）。
+     * 把语音包从信令承载发出去，核心网侧的 SDF 仍然按五元组分类，
+     * 转发不受影响，但语义上应该走默认承载。
+     */
+    uint32_t teid = ltesim_session_primary_teid(tun_fd);
+    const ltesim_bearer_t *b;
 
-    if (!b)
+    if (teid == 0)
         return;    /* 表项已被删，事件是批处理里的陈旧项 */
+
+    b = ltesim_session_get(teid);
+    if (!b)
+        return;
 
     for (;;) {
         uint8_t in[PKT_BUF];
@@ -307,6 +336,7 @@ static void apply_op(const uplane_op_t *op)
          *   每条承载都 close 一次的话，第二次关掉的是已经被内核回收、
          *   又被别的 UE 拿到的 fd 号 —— 那个 UE 的 tun 会凭空消失。 */
         if (ltesim_session_del_ref(op->b.teid, &fd) == 0 && fd >= 0) {
+            /* del_ref 只在「最后一条引用」时交还 fd，所以这里 DEL+close 安全 */
             epoll_ctl(U.epoll_fd, EPOLL_CTL_DEL, fd, NULL);
             close(fd);
         }
@@ -327,13 +357,28 @@ static void apply_op(const uplane_op_t *op)
                 "交给重试）\n", op->b.teid, strerror(errno), op->b.tun_fd);
         return;
     }
-    if (epoll_add(U.epoll_fd, op->b.tun_fd, op->b.teid) < 0) {
-        ltesim_bearer_t tmp;
+    /*
+     * 只有这个 fd **第一次**出现时才 ADD。
+     *
+     * EEXIST 不代表出错 —— 它说明这个 tun 上已经有别的承载注册过了
+     * （同一 UE 的第二个 E-RAB）。这时候什么都不用做：epoll 的 tag 是
+     * fd，事件已经会送到 handle_uplink，那里按主承载取 TEID。
+     *
+     * 关键是**不能在失败时 close(fd)**：那会把整个 UE 的 tun 销毁，
+     * 而它仍然 attached —— 一个「控制面全绿、数据全丢」的静默故障。
+     */
+    if (epoll_add(U.epoll_fd, op->b.tun_fd, (uint64_t)op->b.tun_fd) < 0) {
+        if (errno == EEXIST)
+            return;     /* 同一 tun 的第二条承载，正常 */
 
-        fprintf(stderr, "[uplane] TEID=%u 的 tun 加入 epoll 失败: %s\n",
-                op->b.teid, strerror(errno));
-        ltesim_session_del(op->b.teid, &tmp);
-        close(op->b.tun_fd);
+        {
+            ltesim_bearer_t tmp;
+
+            fprintf(stderr, "[uplane] TEID=%u 的 tun(fd=%d) 加入 epoll 失败: "
+                    "%s（保留 fd，交给重试）\n",
+                    op->b.teid, op->b.tun_fd, strerror(errno));
+            ltesim_session_del(op->b.teid, &tmp);
+        }
     }
 }
 
@@ -382,7 +427,7 @@ static void *uplane_main(void *arg)
             } else if (tag == EV_UDP6) {
                 handle_downlink(U.udp6_fd);
             } else {
-                handle_uplink((uint32_t)tag);
+                handle_uplink((int)tag);
             }
         }
     }

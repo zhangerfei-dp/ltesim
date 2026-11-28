@@ -183,6 +183,39 @@ static void test_fd_shared(void)
     }
 }
 
+static void test_primary_teid(void)
+{
+    ltesim_bearer_t b;
+
+    ltesim_session_init();
+
+    printf("主承载（共享 tun 的上行 TEID）\n");
+
+    /* IMS 场景：默认承载 E-RAB 5 + 语音承载 E-RAB 6，共用一个 tun */
+    b = make(7001, 31); b.erab_id = 5;
+    ltesim_session_add(&b);
+    b = make(7002, 31); b.erab_id = 6;
+    ltesim_session_add(&b);
+
+    CHECK(ltesim_session_primary_teid(31) == 7001,
+          "取 erab_id 最小的那条（E-RAB 5）");
+
+    /* 建立顺序反过来 —— 结果必须一样（确定性） */
+    ltesim_session_init();
+    b = make(7003, 32); b.erab_id = 6;
+    ltesim_session_add(&b);
+    b = make(7004, 32); b.erab_id = 5;
+    ltesim_session_add(&b);
+    CHECK(ltesim_session_primary_teid(32) == 7004,
+          "先注册 E-RAB 6 也不影响：仍取 E-RAB 5");
+
+    CHECK(ltesim_session_primary_teid(99) == 0, "没有承载的 fd 返回 0");
+
+    /* 删掉主承载后，主承载要自动变成剩下那条 */
+    ltesim_session_del(7004, NULL);
+    CHECK(ltesim_session_primary_teid(32) == 7003, "主承载删除后回落到 E-RAB 6");
+}
+
 static int g_visit;
 static int g_visit_sum;
 
@@ -221,6 +254,7 @@ int main(void)
     test_scale();
     test_foreach();
     test_fd_shared();
+    test_primary_teid();
     ltesim_session_fini();
 
     if (g_fail) {

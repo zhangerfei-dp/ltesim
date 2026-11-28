@@ -83,6 +83,21 @@ int ltesim_session_del_ref(uint32_t teid, int *out_fd);
 /* 该 tun_fd 还有几条承载在用它。 */
 int ltesim_session_fd_refs(int tun_fd);
 
+/*
+ * 该 tun_fd 的**主承载** TEID（erab_id 最小的那条，通常是默认承载）。
+ *
+ * 为什么需要：同一 UE 的多个 E-RAB 共用一个 tun，而上行一个包里只能带
+ * 一个 TEID。epoll 对同一个 fd 只能注册一次、只携带一个 tag —— 所以
+ * 必须知道「这个 tun 的上行该用哪个 TEID」。
+ *
+ * 选 erab_id 最小而不是「先注册的」：E-RAB 的建立顺序不保证，但
+ * QCI 5 信令承载 / 默认承载的 erab_id 总是最小的（实测 ICSR 先给 5，
+ * 专用承载随后给 6/7/8）。用最小 id 是确定性的。
+ *
+ * @return TEID；该 fd 没有承载时返回 0
+ */
+uint32_t ltesim_session_primary_teid(int tun_fd);
+
 size_t ltesim_session_count(void);
 
 /*

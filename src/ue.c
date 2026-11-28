@@ -239,6 +239,7 @@ static void ue_mark_attached(sim_ue_t *ue, const char *why);
 static sim_ue_t *ue_find_by_enb_id(uint32_t id);
 static void handle_e_rab_setup_request(S1AP_E_RABSetupRequest_t *req);
 static int ue_route_table(const sim_ue_t *ue);
+static int ue_route_pref(const sim_ue_t *ue);
 
 static uint64_t now_ms(void)
 {
@@ -288,7 +289,7 @@ static void ue_up_reset(sim_ue_t *ue)
         uint32_t a4;
         int tbl = ue_route_table(ue);
         memcpy(&a4, ue->ue_ip.addr, 4);
-        (void)tun_route_del_ue(a4, ue->tun_name, tbl, tbl);
+        (void)tun_route_del_ue(a4, ue->tun_name, tbl, ue_route_pref(ue));
     }
 
     {
@@ -316,6 +317,30 @@ static void ue_up_reset(sim_ue_t *ue)
     ue->tun_name[0] = '\0';
     ue->ue_ip_known = 0;
     memset(&ue->ue_ip, 0, sizeof(ue->ue_ip));
+}
+
+/*
+ * 策略路由规则的**优先级**（ip rule 的 pref）。
+ *
+ * ⚠ 必须 < 32766，否则规则排在 main 表（32766）之后，永远不生效。
+ *
+ * 2026-11-28 实测的坑：原来直接用表号当 pref（15869712）。
+ * `ip rule show` 里规则是存在的、`ip route show table` 也有 default，
+ * 但 `ip route get 10.20.0.1 from 10.67.0.104` 返回的是 `dev eno1` ——
+ * main 表里的直连网段先命中，我的规则根本没被查到。
+ *
+ * 症状是最坏的一种：**判据绿了但没干活**。当时 ping 是通的（走物理网卡
+ * 直连到 DUT 的地址），而 STATS-UP 的 tx/rx 全是 0 —— 一个包都没进 tun。
+ *
+ * 区间选 10000~29999：
+ *   · 避开 0（UERANSIM）、900、5206~5230（PacketRusher）、32766/32767（系统表）
+ *   · 仍远低于 32766
+ * 多个实例共用这段 pref 是安全的：规则按 `from <UE 地址>` 精确匹配，
+ * 地址不同就不会互相劫持。
+ */
+static int ue_route_pref(const sim_ue_t *ue)
+{
+    return 10000 + (ue->idx % 20000);
 }
 
 /*
@@ -423,15 +448,15 @@ static int ue_up_ensure_tun(sim_ue_t *ue)
     {
         int tbl = ue_route_table(ue);
 
-        if (tun_route_add_ue(addr_be, actual, tbl, tbl) < 0) {
+        if (tun_route_add_ue(addr_be, actual, tbl, ue_route_pref(ue)) < 0) {
             LOGW("[%s] 装策略路由失败（%s）：这个 UE 能收下行，但主动发包"
                  "会从物理网卡出去。table=%d",
                     ue->imsi_bcd, strerror(errno), tbl);
         } else if (opt_verbose) {
-            LOGI("[%s] 策略路由：from %s lookup %d, default dev %s",
+            LOGI("[%s] 策略路由：from %s lookup %d pref %d, default dev %s",
                     ue->imsi_bcd,
                     ltesim_ip_to_str(&ue->ue_ip, ipstr, sizeof(ipstr)),
-                    tbl, actual);
+                    tbl, ue_route_pref(ue), actual);
         }
     }
 
