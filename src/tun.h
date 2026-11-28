@@ -69,6 +69,54 @@ int tun_up(const char *name);
 int tun_name(const char *name, char *out);
 
 /*
+ * 给一个 UE 装策略路由：源地址 = addr_be 的包，查 table_id 这张独立表，
+ * 表里 default 指向 tun_name。
+ *
+ * 为什么必须有：只建 tun 不配路由，UE 一个包都发不出去 —— 内核按**目的**
+ * 选路，10.20.0.1 落在直连网段里，包从物理网卡就走了，根本不进 tun。
+ *
+ * 为什么是策略路由而不是全局 default：在 --network host 下全局路由表是
+ * 全主机共享的。uplane 自己也要 sendto(SGW-U:2152)，一旦那条目的地址被
+ * 路由回 tun，GTP-U 包会被自己读回来再封装一层 —— 实测一分钟 1.58 GB 的
+ * 无限封装环。策略路由按**源地址**匹配，宿主自己的包不受影响。
+ *
+ * @param addr_be    UE 的 IPv4 地址（网络字节序）
+ * @param tun_name   承载 UE 的 tun
+ * @param table_id   路由表号（>0，调用方保证互不冲突）
+ * @param priority   ip rule 的优先级（>0）
+ * @return 0 成功；-1 失败（errno = 内核错误码；EEXIST 视为成功）
+ */
+int tun_route_add_ue(uint32_t addr_be, const char *tun_name,
+                     int table_id, int priority);
+
+/*
+ * 撤销 tun_route_add_ue 装的两条规则。不存在也算成功（幂等）。
+ * 顺序上先删路由再删 rule —— 反过来会让 rule 短暂指向空表，
+ * 那段时间 UE 的包被内核判 unreachable。
+ */
+int tun_route_del_ue(uint32_t addr_be, const char *tun_name,
+                     int table_id, int priority);
+
+/*
+ * 启动时清掉本实例上辈子留下的规则。
+ *
+ * 为什么需要：`docker rm -f` / 断电发的是 SIGKILL，进程没机会执行
+ * tun_route_del_ue。残留的 rule 指向一个已经消失的 tun，而 UE 地址被
+ * 重新分配时，旧 rule 会先匹配上 —— 那个 UE 的包会被判 unreachable。
+ * 实测：停掉容器后 `ip rule` 里仍留着 from 10.66.4.90。
+ *
+ * 所有权判据：table 号的高 16 位等于 host_tag（= --local-ip 的末字节），
+ * 且 table >= 10000（避开系统表 254/255 与 UERANSIM 的 1000/1001）。
+ * host_tag 为 0 时拒绝执行 —— 那种前缀会和系统小表号重叠。
+ *
+ * @return 0 成功；-1 失败（errno）
+ */
+int tun_route_cleanup(uint8_t host_tag);
+
+/* 清理时是否打印每条删除失败的详情（默认静默）。 */
+void tun_route_verbose(int on);
+
+/*
  * 在接口上关闭 IPv6（写 /proc/sys/net/ipv6/conf/<name>/disable_ipv6）。
  *
  * 为什么需要：把一个 tun 置 UP 时，只要 IPv6 没被禁用，内核会立刻发

@@ -140,6 +140,49 @@ static void test_scale(void)
     CHECK(ltesim_session_count() == 0, "全部删除后 count = 0");
 }
 
+static void test_fd_shared(void)
+{
+    ltesim_bearer_t b;
+    int fd = -1;
+
+    ltesim_session_init();
+
+    printf("共享 tun_fd：只有最后一条才交还 fd\n");
+
+    /* 同一 UE 的两条承载（默认 + 专用）共用一个 tun */
+    b = make(5001, 11);
+    ltesim_session_add(&b);
+    b = make(5002, 11);
+    ltesim_session_add(&b);
+
+    CHECK(ltesim_session_fd_refs(11) == 2, "计入 2 条");
+
+    CHECK(ltesim_session_del_ref(5001, &fd) == 0 && fd == -1,
+          "删第一条：不交还 fd（还有人在用）");
+    CHECK(ltesim_session_fd_refs(11) == 1, "剩 1 条");
+
+    CHECK(ltesim_session_del_ref(5002, &fd) == 0 && fd == 11,
+          "删最后一条：交还 fd = 11");
+    CHECK(ltesim_session_fd_refs(11) == 0, "没有引用");
+
+    /* 这个分支是 2026-11-28 的缺陷本体：
+     * 每条承载都 close 一次 ⇒ 第二次关掉的是别人的 fd */
+    {
+        ltesim_bearer_t a, c;
+
+        ltesim_session_init();
+        a = make(6001, 21);
+        ltesim_session_add(&a);
+        ltesim_session_del_ref(6001, &fd);
+        CHECK(fd == 21, "独立 fd 正常交还");
+
+        c = make(6002, 21);
+        ltesim_session_add(&c);
+        ltesim_session_del_ref(6002, &fd);
+        CHECK(fd == 21, "fd 号被复用时仍然正确交还");
+    }
+}
+
 static int g_visit;
 static int g_visit_sum;
 
@@ -177,6 +220,7 @@ int main(void)
     test_stale_teid();
     test_scale();
     test_foreach();
+    test_fd_shared();
     ltesim_session_fini();
 
     if (g_fail) {

@@ -65,6 +65,24 @@ const ltesim_bearer_t *ltesim_session_get(uint32_t teid);
  */
 int ltesim_session_del(uint32_t teid, ltesim_bearer_t *out);
 
+/*
+ * 删除一条承载，并在**它是这个 tun_fd 的最后一条**时才交还 fd。
+ *
+ * 为什么不能直接把 tun_fd 交给调用方 close（2026-11-28 实测的缺陷）：
+ *   同一个 UE 的多个 E-RAB 共用一个 tun。如果每条承载被删时都 close 一次，
+ *   第二次 close 的是**已经被内核回收、又被别的 UE 拿到的 fd 号** ——
+ *   那个 UE 的 tun 就此消失，而它仍然 attached。
+ *   实测现象：10 个 UE 全部 attached、10 条规则都在，但只有 9 个 tun，
+ *   其中 1 个 UE 的 ping 稳定 100% 丢。
+ *
+ * @param out_fd 最后一条时写入 fd；否则写 -1
+ * @return 0 成功；-1 不存在
+ */
+int ltesim_session_del_ref(uint32_t teid, int *out_fd);
+
+/* 该 tun_fd 还有几条承载在用它。 */
+int ltesim_session_fd_refs(int tun_fd);
+
 size_t ltesim_session_count(void);
 
 /*

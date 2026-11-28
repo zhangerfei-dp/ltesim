@@ -29,7 +29,7 @@ COPY src/ /usrc/
 RUN set -e; \
     LIBDIR=/open5gs/install/lib/x86_64-linux-gnu; \
     cd /src/open5gs/build; \
-    gcc -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+    gcc -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare \
         -o /ue_sim \
         /usrc/ue.c /usrc/gtpu.c /usrc/tun.c /usrc/bearer.c \
         /usrc/session.c /usrc/uplane.c \

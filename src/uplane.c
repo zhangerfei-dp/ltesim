@@ -297,21 +297,34 @@ static void handle_uplink(uint32_t teid)
 static void apply_op(const uplane_op_t *op)
 {
     if (op->is_del) {
-        ltesim_bearer_t b;
+        int fd = -1;
 
         /* DEL 与 close 都在数据面线程里做：同一个线程既在 epoll_wait
-         * 又在关 fd，就不存在「fd 号被回收后读到别人的包」的竞态。 */
-        if (ltesim_session_del(op->b.teid, &b) == 0) {
-            epoll_ctl(U.epoll_fd, EPOLL_CTL_DEL, b.tun_fd, NULL);
-            close(b.tun_fd);
+         * 又在关 fd，就不存在「fd 号被回收后读到别人的包」的竞态。
+         *
+         * ⚠ 只在**最后一条**用到这个 fd 的承载被删时才 close：
+         *   同一 UE 的多个 E-RAB 共用同一个 tun（见 session.h 的说明）。
+         *   每条承载都 close 一次的话，第二次关掉的是已经被内核回收、
+         *   又被别的 UE 拿到的 fd 号 —— 那个 UE 的 tun 会凭空消失。 */
+        if (ltesim_session_del_ref(op->b.teid, &fd) == 0 && fd >= 0) {
+            epoll_ctl(U.epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+            close(fd);
         }
         return;
     }
 
     if (ltesim_session_add(&op->b) < 0) {
-        fprintf(stderr, "[uplane] 承载 TEID=%u 入表失败: %s，关闭 tun\n",
-                op->b.teid, strerror(errno));
-        close(op->b.tun_fd);
+        /*
+         * **不要 close 这个 fd。**
+         *
+         * 它属于这个 UE 的 tun，同 UE 的其它承载（以及后续重试）还在用它。
+         * 一关就把整个 tun 销毁 —— 那个 UE 会静默丢所有包，而它仍然
+         * attached、所有控制面判据全绿。实测踩过：TEID 重复导致第二个 UE
+         * 的 tun 被这里关掉。
+         * fd 的释放只发生在「最后一条引用它的承载被删」（session_del_ref）。
+         */
+        fprintf(stderr, "[uplane] 承载 TEID=%u 入表失败: %s（保留 tun fd=%d，"
+                "交给重试）\n", op->b.teid, strerror(errno), op->b.tun_fd);
         return;
     }
     if (epoll_add(U.epoll_fd, op->b.tun_fd, op->b.teid) < 0) {

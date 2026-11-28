@@ -238,6 +238,7 @@ static void ue_mark_attached(sim_ue_t *ue, const char *why);
  *   隐式声明与真实定义冲突就变成硬错误。补上本来就该有的声明。 */
 static sim_ue_t *ue_find_by_enb_id(uint32_t id);
 static void handle_e_rab_setup_request(S1AP_E_RABSetupRequest_t *req);
+static int ue_route_table(const sim_ue_t *ue);
 
 static uint64_t now_ms(void)
 {
@@ -280,17 +281,63 @@ static void ue_up_reset(sim_ue_t *ue)
 {
     int i;
 
-    for (i = 0; i < OGS_MAX_NUM_OF_BEARER; i++) {
-        if (ue->up_bearer[i].used && ue->up_bearer[i].registered)
-            ltesim_uplane_del_bearer(ue->up_bearer[i].teid);
-        memset(&ue->up_bearer[i], 0, sizeof(ue->up_bearer[i]));
+    /* 先撤策略路由 —— 它需要 ue_ip 和 tun_name，后面会被清掉。
+     * 不撤的话 rule 会一直留着（tun 消失后指向空表），churn 几百次之后
+     * 主机的 rule 列表会变得很长，而且那些 UE 地址被重新分配时会命中旧表。 */
+    if (ue->ue_ip_known && ue->ue_ip.af == AF_INET && ue->tun_name[0]) {
+        uint32_t a4;
+        int tbl = ue_route_table(ue);
+        memcpy(&a4, ue->ue_ip.addr, 4);
+        (void)tun_route_del_ue(a4, ue->tun_name, tbl, tbl);
+    }
+
+    {
+        int any_registered = 0;
+
+        for (i = 0; i < OGS_MAX_NUM_OF_BEARER; i++) {
+            if (ue->up_bearer[i].used && ue->up_bearer[i].registered) {
+                ltesim_uplane_del_bearer(ue->up_bearer[i].teid);
+                any_registered = 1;
+            }
+            memset(&ue->up_bearer[i], 0, sizeof(ue->up_bearer[i]));
+        }
+
+        /*
+         * fd 的所有权：
+         *   · 有承载注册过 → 已移交数据面，最后一个引用删除时由它 close
+         *   · 一条都没注册成功 → 还在我们手上，必须自己关（否则泄漏 fd；
+         *     泄漏到耗尽后 tun_create 全失败，症状是「后面所有 UE 没用户面」）
+         */
+        if (!any_registered && ue->tun_fd >= 0)
+            close(ue->tun_fd);
     }
     ue->n_up_bearer = 0;
-    /* tun fd 的所有权在数据面线程：最后一个承载删除时它负责 close */
     ue->tun_fd = -1;
     ue->tun_name[0] = '\0';
     ue->ue_ip_known = 0;
     memset(&ue->ue_ip, 0, sizeof(ue->ue_ip));
+}
+
+/*
+ * 这个 UE 的策略路由表号。
+ *
+ * 必须**全局唯一**：两个 ltesim 实例都用 --local-ip 的不同地址，
+ * 各自的 idx 都从 0 开始 —— 只用 idx 会让两个实例抢同一张表，
+ * 后果是 A 实例的 UE 发出去的包按 B 实例的 default 路由走。
+ *
+ * 组合方式：本地地址末字节 << 16 | idx。末字节不同 ⇒ 区间不重叠。
+ */
+static int ue_route_table(const sim_ue_t *ue)
+{
+    uint8_t last = 0;
+
+    if (opt_local_ip) {
+        struct in_addr a;
+
+        if (inet_pton(AF_INET, opt_local_ip, &a) == 1)
+            last = ((const uint8_t *)&a)[3];
+    }
+    return 10000 + ((int)last << 16) + (ue->idx & 0xFFFF);
 }
 
 static int ue_up_ensure_tun(sim_ue_t *ue)
@@ -300,8 +347,29 @@ static int ue_up_ensure_tun(sim_ue_t *ue)
     uint32_t addr_be;
     int fd;
 
-    if (ue->tun_fd >= 0)
-        return 0;
+    if (ue->tun_fd >= 0) {
+        /* fd 可能已经被关掉了（承载被删 / 别处的 close）。
+         * F_GETFD 是唯一可靠的「这个 fd 还有效吗」判断 —— 直接信任
+         * ue->tun_fd >= 0 会在 fd 失效后把新承载注册到一个死 fd 上。 */
+        if (fcntl(ue->tun_fd, F_GETFD) >= 0)
+            return 0;
+
+        ue->tun_fd = -1;
+        ue->tun_name[0] = '\0';
+        ue->n_up_bearer = 0;
+        /* 本 UE 的承载都指向那个死 tun —— 全部标记为未注册，随后重建 */
+        {
+            int k;
+            for (k = 0; k < OGS_MAX_NUM_OF_BEARER; k++) {
+                if (ue->up_bearer[k].used) {
+                    if (ue->up_bearer[k].registered)
+                        ltesim_uplane_del_bearer(ue->up_bearer[k].teid);
+                    ue->up_bearer[k].registered = 0;
+                }
+            }
+        }
+        LOGW("[%s] tun 的 fd 已失效，重建", ue->imsi_bcd);
+    }
 
     if (!ue->ue_ip_known || ue->ue_ip.af != AF_INET) {
         if (!g_tun_warned) {
@@ -346,6 +414,27 @@ static int ue_up_ensure_tun(sim_ue_t *ue)
         return -1;
     }
 
+    /* 策略路由：只让「源地址 = 这个 UE」的包走 tun。
+     *
+     * 必须在 tun_up **之后**装：设备 DOWN 时内核拒绝 default dev 路由，
+     * 返回 ENETDOWN（实测）。而不装的话 UE 的包会按目的地址选路、从
+     * 物理网卡直接出去 —— 一个包都到不了 tun（实测 ping 100% 丢，
+     * 而 eUPF 侧计数一动不动）。 */
+    {
+        int tbl = ue_route_table(ue);
+
+        if (tun_route_add_ue(addr_be, actual, tbl, tbl) < 0) {
+            LOGW("[%s] 装策略路由失败（%s）：这个 UE 能收下行，但主动发包"
+                 "会从物理网卡出去。table=%d",
+                    ue->imsi_bcd, strerror(errno), tbl);
+        } else if (opt_verbose) {
+            LOGI("[%s] 策略路由：from %s lookup %d, default dev %s",
+                    ue->imsi_bcd,
+                    ltesim_ip_to_str(&ue->ue_ip, ipstr, sizeof(ipstr)),
+                    tbl, actual);
+        }
+    }
+
     ue->tun_fd = fd;
     snprintf(ue->tun_name, sizeof(ue->tun_name), "%s", actual);
     LOGI("[%s] 用户面就绪：tun %s（%s/32）", ue->imsi_bcd, actual,
@@ -385,8 +474,25 @@ static uint32_t ue_up_reserve(sim_ue_t *ue, int erab_id,
         return 0;
     }
 
-    if (ue->up_bearer[slot].used && ue->up_bearer[slot].registered)
-        ltesim_uplane_del_bearer(ue->up_bearer[slot].teid);
+    /*
+     * 同一个 E-RAB 被下发两次（MME 在 InitialContextSetupRequest 和
+     * 随后的 E-RABSetupRequest 里都可能带默认承载 E-RAB 5）时，必须**幂等**。
+     *
+     * 早期实现在这里先 del_bearer 再重新分配 TEID。后果是：
+     *   · del_bearer 关掉了这个 UE 的 tun（承载是 tun 的最后引用）
+     *   · ue->tun_fd 仍是旧值，ue_up_ensure_tun 的 `>= 0` 判断认为 tun 还在
+     *   · 新承载被注册到一个**已经关闭的 fd** 上
+     * 实测症状：10 个 UE 全部 attached，但只有 9 个 tun、9 条承载，
+     * 缺的那个 UE ping 稳定 100% 丢。
+     *
+     * 正确做法：保留原 TEID 与注册状态，只刷新对端参数。
+     * TEID 复用在这里是安全的 —— 它就是同一个 E-RAB。
+     */
+    if (ue->up_bearer[slot].used) {
+        ue->up_bearer[slot].peer = *peer;
+        ue->up_bearer[slot].peer_teid = peer_teid;
+        return ue->up_bearer[slot].teid;
+    }
 
     memset(&ue->up_bearer[slot], 0, sizeof(ue->up_bearer[slot]));
     ue->up_bearer[slot].used = 1;
@@ -2821,8 +2927,8 @@ int main(int argc, char **argv)
         case 'h': usage(argv[0]); return 0;
         case 1001: opt_imsi_base = optarg; break;
         case 1002: opt_apn = optarg; break;
-        case 1003: strncpy(k_hex, optarg, sizeof(k_hex) - 1); break;
-        case 1004: strncpy(op_hex, optarg, sizeof(op_hex) - 1); break;
+        case 1003: snprintf(k_hex, sizeof(k_hex), "%s", optarg); break;
+        case 1004: snprintf(op_hex, sizeof(op_hex), "%s", optarg); break;
         case 1005: opt_churn = atoi(optarg); break;
         case 1010: opt_churn_batch = atoi(optarg); break;
         case 1011: opt_churn_rate = atoi(optarg); break;
@@ -2907,6 +3013,21 @@ int main(int argc, char **argv)
              "--local-ip", opt_s1u_port);
     }
 
+    /* 清掉本实例上辈子留下的策略路由。
+     * `docker rm -f` / 断电是 SIGKILL，进程没机会走 ue_up_reset；
+     * 残留的 rule 指向已消失的 tun，UE 地址被重新分配时会把包判 unreachable。 */
+    if (opt_s1u_port > 0 && g_s1u_bind_set && g_s1u_bind.af == AF_INET) {
+        uint8_t tag = g_s1u_bind.addr[3];
+
+        tun_route_verbose(opt_verbose);
+        if (tun_route_cleanup(tag) < 0) {
+            LOGW("清理历史策略路由失败（%s）——若之前有残留，那些 UE 地址"
+                 "可能被旧规则劫持", strerror(errno));
+        } else if (opt_verbose) {
+            LOGI("已清理 host_tag=%u 的历史策略路由", tag);
+        }
+    }
+
     if (opt_s1u_port > 0)
         LOGI("用户面：S1-U UDP %d%s%s，每个 UE 一个 tun（ltesim<idx>，地址取 PAA）",
                 opt_s1u_port,
@@ -2952,7 +3073,7 @@ int main(int argc, char **argv)
             unsigned long long base = strtoull(opt_imsi_base, NULL, 10);
             snprintf(imsi, sizeof(imsi), "%015llu", base + i);
         }
-        strncpy(ue->imsi_bcd, imsi, sizeof(ue->imsi_bcd) - 1);
+        snprintf(ue->imsi_bcd, sizeof(ue->imsi_bcd), "%s", imsi);
         if (parse_imsi(imsi, ue->imsi, &ue->imsi_len) != OGS_OK) {
             LOGE("bad IMSI %s", imsi);
             return 2;

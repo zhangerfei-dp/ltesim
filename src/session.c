@@ -29,7 +29,18 @@ void ltesim_session_init(void)
 {
     memset(g_bucket, 0, sizeof(g_bucket));
     g_count = 0;
-    g_next_teid = 0;
+    /*
+     * **不重置 g_next_teid。**
+     *
+     * 2026-11-28 的实测缺陷：uplane 是在「第一个 UE 附着」时才启动的，
+     * 而启动路径会调这个 init。于是：
+     *   UE0 附着 → teid_alloc() = 1 → uplane_start → init() → 计数器归 0
+     *   UE1 附着 → teid_alloc() = 1 → 表中 EEXIST → 入表失败
+     * 症状是第二个 UE 的 tun 凭空消失、承载数永远少一个。
+     *
+     * TEID 的分配与承载表是两件事：清表不等于要让已发出的 TEID 变得可重用。
+     * DESIGN §4 本来就要求进程生命周期内不复用 TEID。
+     */
 }
 
 void ltesim_session_fini(void)
@@ -120,6 +131,57 @@ int ltesim_session_del(uint32_t teid, ltesim_bearer_t *out)
 
     errno = ENOENT;
     return -1;
+}
+
+int ltesim_session_del_ref(uint32_t teid, int *out_fd)
+{
+    size_t idx = bucket_of(teid);
+    entry_t **pp;
+    int fd = -1;
+    int i;
+
+    if (out_fd)
+        *out_fd = -1;
+
+    for (pp = &g_bucket[idx]; *pp; pp = &(*pp)->next) {
+        entry_t *e = *pp;
+        if (e->b.teid == teid) {
+            fd = e->b.tun_fd;
+            *pp = e->next;
+            free(e);
+            g_count--;
+
+            /* 还有人在用这个 fd 吗？ */
+            for (i = 0; i < SESSION_BUCKETS; i++) {
+                const entry_t *o;
+                for (o = g_bucket[i]; o; o = o->next) {
+                    if (o->b.tun_fd == fd) {
+                        /* 还有人用 —— 不要把 fd 交出去 */
+                        return 0;
+                    }
+                }
+            }
+            if (out_fd)
+                *out_fd = fd;
+            return 0;
+        }
+    }
+
+    errno = ENOENT;
+    return -1;
+}
+
+int ltesim_session_fd_refs(int tun_fd)
+{
+    int i, n = 0;
+
+    for (i = 0; i < SESSION_BUCKETS; i++) {
+        const entry_t *e;
+        for (e = g_bucket[i]; e; e = e->next)
+            if (e->b.tun_fd == tun_fd)
+                n++;
+    }
+    return n;
 }
 
 size_t ltesim_session_count(void)

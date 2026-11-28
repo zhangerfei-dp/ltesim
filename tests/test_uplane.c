@@ -5,11 +5,14 @@
  * 内核协议栈**，同一个设备不会把它再交回读端。第一版就是这么写的，
  * 结果测到的其实是内核自己的应答包，而断言看不出区别。真实路径是：
  *
- *   上行：UDP socket(10.66.0.2) → 内核路由 → tun → uplane → GTP-U → 假 SGW-U
+ *   上行：UDP socket(10.66.0.2) → 策略路由 → tun → uplane → GTP-U → 假 SGW-U
  *   下行：假 SGW-U → GTP-U → uplane → 写 tun → 内核 → UDP socket(10.66.0.2)
  *
- * 因此 tun 配 /24（让 10.66.0.99 走这条路由），对端用一个绑定在
- * 10.66.0.2:9998 的 UDP socket 收 —— 这才是「UE 里的应用看到的东西」。
+ * 上行这一段用的是**真实 UE 的形态**：tun 配 /32 地址 + 一条按源地址匹配的
+ * 策略路由（tun_route_add_ue）。这不是可选项 —— 只建 tun 不装路由，内核
+ * 按**目的**选路会把包从物理网卡发走，一个包都到不了 tun。
+ * （2026-11-28 实测：不装路由时 ping 100% 丢，而 eUPF 侧计数一动不动；
+ *   装上之后 8/8 通。工具若不自带这一步，使用者只会以为核心网坏了。）
  *
  * 退出码：0 通过；1 失败；77 跳过（没有 /dev/net/tun 或没有权限）。
  */
@@ -130,13 +133,26 @@ int main(void)
     if (tun_b < 0)
         return 1;
 
-    /* /24 而不是 /32：要让内核把 10.66.0.99 从这条 tun 路由出去 */
-    CHECK(tun_set_ipv4(name_a, inet_addr("10.66.0.2"), 24) == 0,
-          "UE 侧 tun 配 10.66.0.2/24（10.66.0.99 因此走它）");
+    /* /32 + 策略路由 —— 与 ue.c 里对真实 UE 的做法一致 */
+    {
+        uint32_t ue_addr = inet_addr("10.66.0.2");
+
+        CHECK(tun_set_ipv4(name_a, ue_addr, 32) == 0,
+              "UE 侧 tun 配 10.66.0.2/32（真实 UE 的形态）");
+
+    }
     CHECK(tun_disable_ipv6(name_a) == 0 || errno == ENOENT,
           "关闭 tun 上的 IPv6（否则 UP 时内核会发 RS/MLD）");
     CHECK(tun_set_mtu(name_a, 1400) == 0, "MTU 1400");
     CHECK(tun_up(name_a) == 0 && tun_up(name_b) == 0, "两个 tun 置 UP");
+    /* 路由必须在 UP 之后装（DOWN 时内核回 ENETDOWN） */
+    {
+        int rv = tun_route_add_ue(inet_addr("10.66.0.2"), name_a, 10001, 10001);
+        if (rv != 0)
+            printf("  [dbg] 装路由失败: errno=%d (%s)\n", errno, strerror(errno));
+        CHECK(rv == 0,
+              "装策略路由：from 10.66.0.2 → table 10001 default dev tun");
+    }
 
     /* ── 假 SGW-U ─────────────────────────────────────────────────── */
     fake_sgw = socket(AF_INET, SOCK_DGRAM, 0);
@@ -314,6 +330,13 @@ int main(void)
     close(fake_sgw);
     close(app_sock);
     close(tun_b);
+
+    /* 撤策略路由（幂等；tun 已经被 uplane 关掉了，按名字查不到 ifindex
+     * 时函数只删 rule，不报错） */
+    CHECK(tun_route_del_ue(inet_addr("10.66.0.2"), name_a, 10001, 10001) == 0,
+          "撤策略路由");
+    CHECK(tun_route_del_ue(inet_addr("10.66.0.2"), name_a, 10001, 10001) == 0,
+          "重复撤也成功（幂等）");
 
     if (g_fail) {
         printf("\n\033[31mFAIL\033[0m（%d 项失败）\n", g_fail);
